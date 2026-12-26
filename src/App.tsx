@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from './lib/api';
+import { extractErrorMessage } from './lib/errorUtils';
 import { OverviewView } from './components/OverviewView';
 import { PortalsView } from './components/PortalsView';
 import { TestRunnerView } from './components/TestRunnerView';
@@ -131,8 +132,13 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [mRes, pRes, sRes, rRes, dRes, aRes, bRes] = await Promise.allSettled([
-        api.getDashboard(),
+      // Load dashboard first so static hosting without /api/* switches mode before parallel calls run
+      const dashboard = await api.getDashboard();
+      hasLoadedMetricsRef.current = true;
+      setMetrics(dashboard);
+      setLoadError(null);
+
+      const [pRes, sRes, rRes, dRes, aRes, bRes] = await Promise.allSettled([
         api.getPortals(),
         api.getSchedules(),
         api.getRuns(),
@@ -142,13 +148,6 @@ export default function App() {
       ]);
 
       const failedSections: string[] = [];
-
-      if (mRes.status === 'fulfilled' && mRes.value && typeof mRes.value === 'object') {
-        hasLoadedMetricsRef.current = true;
-        setMetrics(mRes.value);
-      } else {
-        failedSections.push('dashboard');
-      }
 
       if (pRes.status === 'fulfilled' && Array.isArray(pRes.value)) {
         setPortals(pRes.value);
@@ -186,24 +185,14 @@ export default function App() {
         failedSections.push('AI report');
       }
 
-      if (mRes.status === 'rejected') {
-        const reason = mRes.reason instanceof Error ? mRes.reason.message : 'Unable to connect to GovTest AI server.';
-        if (!hasLoadedMetricsRef.current) {
-          setLoadError(reason);
-        } else {
-          setBannerMsg({ kind: 'err', text: `Refresh failed: ${reason}` });
-        }
-      } else {
-        setLoadError(null);
-        if (failedSections.length > 0) {
-          setBannerMsg({
-            kind: 'err',
-            text: `Some sections could not refresh (${failedSections.join(', ')}). Displaying available data.`,
-          });
-        }
+      if (failedSections.length > 0) {
+        setBannerMsg({
+          kind: 'err',
+          text: `Some sections could not refresh (${failedSections.join(', ')}). Displaying available data.`,
+        });
       }
     } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Unable to connect to GovTest AI server.';
+      const reason = extractErrorMessage(err, 'Unable to connect to GovTest AI server.');
       if (!hasLoadedMetricsRef.current) {
         setLoadError(reason);
       } else {

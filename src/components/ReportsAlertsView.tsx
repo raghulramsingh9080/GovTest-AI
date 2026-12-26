@@ -7,7 +7,8 @@ import {
   AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
-import { formatShortTime, severityTextClass } from '../lib/api';
+import { api, formatShortTime, isStaticMode, severityTextClass } from '../lib/api';
+import { extractErrorMessage } from '../lib/errorUtils';
 import type { AlertItem } from '../shared/types';
 
 interface ReportsAlertsViewProps {
@@ -43,18 +44,47 @@ export function ReportsAlertsView({
     setError(null);
     setFeedback(null);
     setDownloading(kind);
-    const url = kind === 'pdf' ? '/api/reports/pdf' : '/api/reports/excel';
-    const filename =
-      kind === 'pdf' ? 'govtest-ai-defect-report.pdf' : 'govtest-ai-report.xlsx';
 
     try {
+      if (isStaticMode()) {
+        const defects = await api.getDefects();
+        const csvEscape = (v: unknown) => {
+          const str = String(v ?? '');
+          const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+          return `"${safe.replace(/"/g, '""')}"`;
+        };
+        const headers = ['Defect ID', 'Title', 'Module', 'Severity', 'Status', 'Affected URL', 'Expected', 'Actual', 'Recommended Action'];
+        const rows = defects.map((d) =>
+          [d.id, d.title, d.module, d.severity, d.status, d.affected_url, d.expected_result, d.actual_result, d.recommended_action]
+            .map(csvEscape)
+            .join(',')
+        );
+        const csv = [headers.join(','), ...rows].join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        const fname = 'govtest-ai-defects.csv';
+        link.download = fname;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+        setFeedback(`Downloaded ${fname} (static-host CSV export; server PDF/Excel require the Node backend).`);
+        return;
+      }
+
+      const url = kind === 'pdf' ? '/api/reports/pdf' : '/api/reports/excel';
+      const filename =
+        kind === 'pdf' ? 'govtest-ai-defect-report.pdf' : 'govtest-ai-report.xlsx';
+
       const res = await fetch(url);
       if (!res.ok) {
         const text = await res.text();
         let message = `Download failed (${res.status}).`;
         try {
-          const parsed = JSON.parse(text) as { error?: string };
-          if (parsed.error) message = parsed.error;
+          const parsed = JSON.parse(text) as unknown;
+          message = extractErrorMessage(parsed, message);
         } catch {
           // keep fallback message
         }
@@ -71,7 +101,7 @@ export function ReportsAlertsView({
       setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
       setFeedback(`Downloaded ${filename}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Unable to download ${kind.toUpperCase()} report.`);
+      setError(extractErrorMessage(err, `Unable to download ${kind.toUpperCase()} report.`));
     } finally {
       setDownloading(null);
     }

@@ -8,6 +8,7 @@ import {
   Building2,
 } from 'lucide-react';
 import { api, formatShortTime } from '../lib/api';
+import { extractErrorMessage } from '../lib/errorUtils';
 import type { DemoApplication, DemoDefectConfig, DemoPayment } from '../shared/types';
 
 interface DemoPortalViewProps {
@@ -39,31 +40,8 @@ const DEFECT_TOGGLES: Array<{
   { key: 'mobile_overflow_defect', label: 'Mobile overflow layout', desc: 'Flags 390px horizontal overflow on status table' },
 ];
 
-async function fetchJsonSafe(
-  url: string,
-  init?: RequestInit
-): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
-  const res = await fetch(url, init);
-  const text = await res.text();
-  let parsed: unknown = {};
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { message: text.slice(0, 160) };
-    }
-  }
-  const data =
-    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : { _raw: parsed };
-  return { ok: res.ok, status: res.status, data };
-}
-
 function getErrText(data: Record<string, unknown>, fallback: string): string {
-  if (typeof data.message === 'string' && data.message.trim()) return data.message;
-  if (typeof data.error === 'string' && data.error.trim()) return data.error;
-  return fallback;
+  return extractErrorMessage(data, fallback);
 }
 
 export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
@@ -151,7 +129,8 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     setLoadingContact(true);
     setContactError(null);
     const t0 = performance.now();
-    fetchJsonSafe('/api/demo-portal/contact-info')
+    api
+      .demoCall({ action: 'contactInfo' })
       .then(({ ok, status, data }) => {
         if (cancelled) return;
         if (!ok) {
@@ -256,9 +235,7 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     setTestingLink(true);
     setLinkResult(null);
     try {
-      const { ok, status, data } = await fetchJsonSafe(
-        '/api/demo-portal/services/birth-certificate-legacy'
-      );
+      const { ok, status, data } = await api.demoCall({ action: 'legacyLink' });
       if (!ok) {
         setLinkResult({
           ok: false,
@@ -285,15 +262,14 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     setRegBusy(true);
     setRegFeedback(null);
     try {
-      const { ok, data } = await fetchJsonSafe('/api/demo-portal/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { ok, data } = await api.demoCall({
+        action: 'register',
+        body: {
           full_name: regName.trim(),
           email: regEmail.trim(),
           phone: regPhone.trim(),
           address: regAddress.trim(),
-        }),
+        },
       });
       if (!ok) {
         setRegFeedback({ ok: false, text: getErrText(data, 'Registration failed.') });
@@ -326,15 +302,14 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     setAppBusy(true);
     setAppFeedback(null);
     try {
-      const { ok, status, data } = await fetchJsonSafe('/api/demo-portal/applications', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { ok, status, data } = await api.demoCall({
+        action: 'createApplication',
+        body: {
           citizen_name: appName.trim(),
           email: appEmail.trim(),
           certificate_type: appType,
           purpose: appPurpose.trim(),
-        }),
+        },
       });
       if (!ok) {
         setAppFeedback({
@@ -383,9 +358,10 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     }
     setLookupBusy(true);
     try {
-      const { ok, data } = await fetchJsonSafe(
-        `/api/demo-portal/applications/${encodeURIComponent(trimmed)}`
-      );
+      const { ok, data } = await api.demoCall({
+        action: 'lookupApplication',
+        trackingId: trimmed,
+      });
       if (!ok) {
         setLookupError(getErrText(data, 'Application not found.'));
       } else if (!data.tracking_id) {
@@ -417,14 +393,13 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     }
     setCBusy(true);
     try {
-      const { ok, data } = await fetchJsonSafe('/api/demo-portal/contact', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { ok, data } = await api.demoCall({
+        action: 'submitContact',
+        body: {
           full_name: trimmedName,
           email: trimmedEmail,
           message: trimmedMessage,
-        }),
+        },
       });
       if (!ok) {
         setCFeedback({ ok: false, text: getErrText(data, 'Failed to submit inquiry.') });
@@ -459,14 +434,13 @@ export function DemoPortalView({ onRunRetest }: DemoPortalViewProps) {
     }
     setPayBusy(true);
     try {
-      const { ok, status, data } = await fetchJsonSafe('/api/demo-portal/payments/charge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { ok, status, data } = await api.demoCall({
+        action: 'payFee',
+        body: {
           tracking_id: trimmedId,
           amount: numericAmount,
           method: 'Sandbox Card',
-        }),
+        },
       });
       if (!ok) {
         setPayFeedback({

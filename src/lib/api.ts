@@ -14,8 +14,26 @@ import type {
   TestRun,
   ViewportMode,
 } from '../shared/types';
+import { extractErrorMessage } from './errorUtils';
+import { staticStore } from './staticDemoStore';
 
-async function request<T>(url: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+let staticMode = false;
+
+export function isStaticMode(): boolean {
+  return staticMode;
+}
+
+class BackendUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackendUnavailableError';
+  }
+}
+
+async function rawFetchJson(
+  url: string,
+  init?: RequestInit & { timeoutMs?: number }
+): Promise<{ ok: boolean; status: number; data: unknown; isMissingBackend: boolean }> {
   const method = (init?.method ?? 'GET').toUpperCase();
   const isGet = method === 'GET';
   const timeoutMs = init?.timeoutMs ?? (url.includes('/api/ai/') || url.includes('/analyze') ? 45_000 : 12_000);
@@ -44,45 +62,40 @@ async function request<T>(url: string, init?: RequestInit & { timeoutMs?: number
       });
       const text = await res.text();
       const contentType = res.headers.get('content-type') ?? '';
+      const isHtml = /^\s*<!doctype|^\s*<html/i.test(text) || contentType.includes('text/html');
       let data: unknown = {};
 
-      if (text) {
-        if (/^\s*<!doctype|^\s*<html/i.test(text) || contentType.includes('text/html')) {
-          throw new Error(
-            res.ok
-              ? `Server returned HTML instead of JSON for ${url}. Please restart the server.`
-              : `Server unavailable (${res.status}) while loading ${url}.`
-          );
-        }
+      if (text && !isHtml) {
         try {
           data = JSON.parse(text);
         } catch {
-          if (!res.ok) {
-            throw new Error(`Request failed (${res.status}): ${text.slice(0, 140)}`);
-          }
-          throw new Error(`Invalid JSON response (${res.status}) from ${url}.`);
+          data = { message: text.slice(0, 160) };
         }
       }
 
-      if (!res.ok) {
-        const obj = (data ?? {}) as { error?: string; message?: string };
-        const err = new Error(obj.error || obj.message || `Request failed (${res.status})`);
-        if (isGet && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
-          lastError = err;
-          await new Promise((r) => setTimeout(r, 400));
-          continue;
-        }
-        throw err;
+      const isMissingBackend = Boolean(
+        isHtml ||
+          res.status === 405 ||
+          (res.status === 404 &&
+            (url === '/api/dashboard' ||
+              (data &&
+                typeof data === 'object' &&
+                'error' in data &&
+                typeof (data as Record<string, unknown>).error === 'object')))
+      );
+
+      if (res.status >= 502 && res.status <= 504 && isGet && attempt < maxAttempts) {
+        lastError = new Error(extractErrorMessage(data, `Server temporarily unavailable (${res.status}).`));
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
       }
 
-      return data as T;
+      return { ok: res.ok && !isHtml, status: res.status, data, isMissingBackend };
     } catch (err) {
       const errorObj =
         err instanceof Error && err.name === 'AbortError'
           ? new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s for ${url}.`)
-          : err instanceof Error
-            ? err
-            : new Error('Network error while contacting the server.');
+          : new Error(extractErrorMessage(err, 'Network error while contacting the server.'));
       lastError = errorObj;
       if (isGet && attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 400));
@@ -97,93 +110,255 @@ async function request<T>(url: string, init?: RequestInit & { timeoutMs?: number
   throw lastError ?? new Error('Unable to complete request.');
 }
 
-export const api = {
-  getDashboard: () => request<DashboardMetrics>('/api/dashboard'),
+async function request<T>(url: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const { ok, status, data, isMissingBackend } = await rawFetchJson(url, init);
+  if (!ok) {
+    const message = extractErrorMessage(
+      data,
+      isMissingBackend
+        ? `Backend API endpoint ${url} is not available on this host.`
+        : `Request failed (${status}).`
+    );
+    if (isMissingBackend) {
+      throw new BackendUnavailableError(message);
+    }
+    throw new Error(message);
+  }
+  return data as T;
+}
 
-  getPortals: () => request<Portal[]>('/api/portals'),
-  createPortal: (payload: {
+export const api = {
+  getDashboard: async (): Promise<DashboardMetrics> => {
+    if (staticMode) return staticStore.getDashboard();
+    try {
+      return await request<DashboardMetrics>('/api/dashboard');
+    } catch (err) {
+      if (err instanceof BackendUnavailableError) {
+        staticMode = true;
+        return staticStore.getDashboard();
+      }
+      throw err;
+    }
+  },
+
+  getPortals: async (): Promise<Portal[]> => {
+    if (staticMode) return staticStore.getPortals();
+    return request<Portal[]>('/api/portals');
+  },
+  createPortal: async (payload: {
     name: string;
     department: string;
     base_url: string;
     environment: string;
     check_interval_min: number;
-  }) =>
-    request<Portal>('/api/portals', {
+  }): Promise<Portal> => {
+    if (staticMode) return staticStore.createPortal(payload);
+    return request<Portal>('/api/portals', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
-  deletePortal: (id: number) =>
-    request<{ ok: boolean }>(`/api/portals/${id}`, { method: 'DELETE' }),
+    });
+  },
+  deletePortal: async (id: number): Promise<{ ok: boolean }> => {
+    if (staticMode) return staticStore.deletePortal(id);
+    return request<{ ok: boolean }>(`/api/portals/${id}`, { method: 'DELETE' });
+  },
 
-  getSchedules: () => request<Schedule[]>('/api/schedules'),
-  updateSchedule: (id: number, payload: Partial<{
-    interval_minutes: number;
-    enabled: boolean;
-    viewport: ViewportMode;
-    check_links: boolean;
-    check_forms: boolean;
-    check_submissions: boolean;
-    check_payments: boolean;
-    check_performance: boolean;
-    check_compatibility: boolean;
-  }>) =>
-    request<Schedule>(`/api/schedules/${id}`, {
+  getSchedules: async (): Promise<Schedule[]> => {
+    if (staticMode) return staticStore.getSchedules();
+    return request<Schedule[]>('/api/schedules');
+  },
+  updateSchedule: async (
+    id: number,
+    payload: Partial<{
+      interval_minutes: number;
+      enabled: boolean;
+      viewport: ViewportMode;
+      check_links: boolean;
+      check_forms: boolean;
+      check_submissions: boolean;
+      check_payments: boolean;
+      check_performance: boolean;
+      check_compatibility: boolean;
+    }>
+  ): Promise<Schedule> => {
+    if (staticMode) return staticStore.updateSchedule(id, payload);
+    return request<Schedule>(`/api/schedules/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
-    }),
+    });
+  },
 
-  getRuns: () => request<TestRun[]>('/api/runs'),
-  getRunDetail: (id: number) => request<{ run: TestRun; results: TestResult[] }>(`/api/runs/${id}`),
-  executeRun: (payload: {
+  getRuns: async (): Promise<TestRun[]> => {
+    if (staticMode) return staticStore.getRuns();
+    return request<TestRun[]>('/api/runs');
+  },
+  getRunDetail: async (id: number): Promise<{ run: TestRun; results: TestResult[] }> => {
+    if (staticMode) return staticStore.getRunDetail(id);
+    return request<{ run: TestRun; results: TestResult[] }>(`/api/runs/${id}`);
+  },
+  executeRun: async (payload: {
     portal_id: number;
     viewport: ViewportMode;
     trigger_type?: 'manual' | 'retest';
     modules?: TestModule[];
-  }) =>
-    request<{ runId: number; passed: number; failed: number; warning: number; total: number }>(
+  }): Promise<{ runId: number; passed: number; failed: number; warning: number; total: number }> => {
+    if (staticMode) return staticStore.executeRun(payload);
+    return request<{ runId: number; passed: number; failed: number; warning: number; total: number }>(
       '/api/runs/execute',
       { method: 'POST', body: JSON.stringify(payload) }
-    ),
+    );
+  },
 
-  getDefects: (params?: { status?: string; severity?: string }) => {
+  getDefects: async (params?: { status?: string; severity?: string }): Promise<Defect[]> => {
+    if (staticMode) return staticStore.getDefects(params);
     const qs = new URLSearchParams();
     if (params?.status && params.status !== 'all') qs.set('status', params.status);
     if (params?.severity && params.severity !== 'all') qs.set('severity', params.severity);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<Defect[]>(`/api/defects${suffix}`);
   },
-  getDefect: (id: string) => request<Defect>(`/api/defects/${encodeURIComponent(id)}`),
-  updateDefectStatus: (id: string, status: DefectStatus) =>
-    request<Defect>(`/api/defects/${encodeURIComponent(id)}`, {
+  getDefect: async (id: string): Promise<Defect> => {
+    if (staticMode) return staticStore.getDefect(id);
+    return request<Defect>(`/api/defects/${encodeURIComponent(id)}`);
+  },
+  updateDefectStatus: async (id: string, status: DefectStatus): Promise<Defect> => {
+    if (staticMode) return staticStore.updateDefectStatus(id, status);
+    return request<Defect>(`/api/defects/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
-    }),
-  retestDefect: (id: string) =>
-    request<{ run: { runId: number; passed: number; failed: number }; defect: Defect }>(
+    });
+  },
+  retestDefect: async (
+    id: string
+  ): Promise<{ run: { runId: number; passed: number; failed: number }; defect: Defect }> => {
+    if (staticMode) return staticStore.retestDefect(id);
+    return request<{ run: { runId: number; passed: number; failed: number }; defect: Defect }>(
       `/api/defects/${encodeURIComponent(id)}/retest`,
       { method: 'POST' }
-    ),
-  analyzeDefect: (id: string) =>
-    request<Defect>(`/api/defects/${encodeURIComponent(id)}/analyze`, { method: 'POST' }),
+    );
+  },
+  analyzeDefect: async (id: string): Promise<Defect> => {
+    if (staticMode) {
+      throw new Error('AI defect analysis requires the backend server with GEMINI_API_KEY configured.');
+    }
+    return request<Defect>(`/api/defects/${encodeURIComponent(id)}/analyze`, { method: 'POST' });
+  },
 
-  getLatestBatchAi: () => request<BatchAiAnalysisResult | null>('/api/ai/batch-latest'),
-  runBatchAi: () => request<BatchAiAnalysisResult>('/api/ai/analyze-batch', { method: 'POST' }),
+  getLatestBatchAi: async (): Promise<BatchAiAnalysisResult | null> => {
+    if (staticMode) return null;
+    return request<BatchAiAnalysisResult | null>('/api/ai/batch-latest');
+  },
+  runBatchAi: async (): Promise<BatchAiAnalysisResult> => {
+    if (staticMode) {
+      throw new Error('AI defect clustering requires the backend server with GEMINI_API_KEY configured.');
+    }
+    return request<BatchAiAnalysisResult>('/api/ai/analyze-batch', { method: 'POST' });
+  },
 
-  getAlerts: () => request<AlertItem[]>('/api/alerts'),
-  acknowledgeAlert: (id: number) =>
-    request<{ ok: boolean }>(`/api/alerts/${id}/acknowledge`, { method: 'PATCH' }),
-  acknowledgeAllAlerts: () =>
-    request<{ ok: boolean }>('/api/alerts/acknowledge-all', { method: 'POST' }),
+  getAlerts: async (): Promise<AlertItem[]> => {
+    if (staticMode) return staticStore.getAlerts();
+    return request<AlertItem[]>('/api/alerts');
+  },
+  acknowledgeAlert: async (id: number): Promise<{ ok: boolean }> => {
+    if (staticMode) return staticStore.acknowledgeAlert(id);
+    return request<{ ok: boolean }>(`/api/alerts/${id}/acknowledge`, { method: 'PATCH' });
+  },
+  acknowledgeAllAlerts: async (): Promise<{ ok: boolean }> => {
+    if (staticMode) return staticStore.acknowledgeAllAlerts();
+    return request<{ ok: boolean }>('/api/alerts/acknowledge-all', { method: 'POST' });
+  },
 
   // Demo Government Portal
-  getDemoConfig: () => request<DemoDefectConfig>('/api/demo-portal/config'),
-  updateDemoConfig: (payload: Partial<DemoDefectConfig>) =>
-    request<DemoDefectConfig>('/api/demo-portal/config', {
+  getDemoConfig: async (): Promise<DemoDefectConfig> => {
+    if (staticMode) return staticStore.getDemoConfig();
+    return request<DemoDefectConfig>('/api/demo-portal/config');
+  },
+  updateDemoConfig: async (payload: Partial<DemoDefectConfig>): Promise<DemoDefectConfig> => {
+    if (staticMode) return staticStore.updateDemoConfig(payload);
+    return request<DemoDefectConfig>('/api/demo-portal/config', {
       method: 'PATCH',
       body: JSON.stringify(payload),
-    }),
-  getDemoApplications: () => request<DemoApplication[]>('/api/demo-portal/applications'),
-  getDemoPayments: () => request<DemoPayment[]>('/api/demo-portal/payments'),
+    });
+  },
+  getDemoApplications: async (): Promise<DemoApplication[]> => {
+    if (staticMode) return staticStore.getDemoApplications();
+    return request<DemoApplication[]>('/api/demo-portal/applications');
+  },
+  getDemoPayments: async (): Promise<DemoPayment[]> => {
+    if (staticMode) return staticStore.getDemoPayments();
+    return request<DemoPayment[]>('/api/demo-portal/payments');
+  },
+  demoCall: async (
+    endpoint:
+      | { action: 'legacyLink' }
+      | { action: 'register'; body: { full_name: string; email: string; phone: string; address: string } }
+      | { action: 'createApplication'; body: { citizen_name: string; email: string; certificate_type: string; purpose: string } }
+      | { action: 'lookupApplication'; trackingId: string }
+      | { action: 'contactInfo' }
+      | { action: 'submitContact'; body: { full_name: string; email: string; message: string } }
+      | { action: 'payFee'; body: { tracking_id: string; amount: number; method: string } }
+  ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
+    if (staticMode) {
+      switch (endpoint.action) {
+        case 'legacyLink':
+          return staticStore.demoLegacyLink();
+        case 'register':
+          return staticStore.demoRegister(endpoint.body);
+        case 'createApplication':
+          return staticStore.demoCreateApplication(endpoint.body);
+        case 'lookupApplication':
+          return staticStore.demoLookupApplication(endpoint.trackingId);
+        case 'contactInfo': {
+          const res = staticStore.demoContactInfo();
+          if (res.data.slow_mode_active) {
+            await new Promise((r) => setTimeout(r, 2550));
+          }
+          return res;
+        }
+        case 'submitContact':
+          return staticStore.demoSubmitContact(endpoint.body);
+        case 'payFee':
+          return staticStore.demoPayFee(endpoint.body);
+      }
+    }
+
+    let url = '';
+    let init: RequestInit | undefined;
+    switch (endpoint.action) {
+      case 'legacyLink':
+        url = '/api/demo-portal/services/birth-certificate-legacy';
+        break;
+      case 'register':
+        url = '/api/demo-portal/register';
+        init = { method: 'POST', body: JSON.stringify(endpoint.body) };
+        break;
+      case 'createApplication':
+        url = '/api/demo-portal/applications';
+        init = { method: 'POST', body: JSON.stringify(endpoint.body) };
+        break;
+      case 'lookupApplication':
+        url = `/api/demo-portal/applications/${encodeURIComponent(endpoint.trackingId)}`;
+        break;
+      case 'contactInfo':
+        url = '/api/demo-portal/contact-info';
+        break;
+      case 'submitContact':
+        url = '/api/demo-portal/contact';
+        init = { method: 'POST', body: JSON.stringify(endpoint.body) };
+        break;
+      case 'payFee':
+        url = '/api/demo-portal/payments/charge';
+        init = { method: 'POST', body: JSON.stringify(endpoint.body) };
+        break;
+    }
+
+    const { ok, status, data } = await rawFetchJson(url, init);
+    const normalized =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    return { ok, status, data: normalized };
+  },
 };
 
 export function formatShortTime(iso: string | null): string {
