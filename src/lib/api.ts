@@ -15,35 +15,86 @@ import type {
   ViewportMode,
 } from '../shared/types';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+async function request<T>(url: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const isGet = method === 'GET';
+  const timeoutMs = init?.timeoutMs ?? (url.includes('/api/ai/') || url.includes('/analyze') ? 45_000 : 12_000);
+  const maxAttempts = isGet ? 2 : 1;
+
   const headers: Record<string, string> = {};
   if (init?.body) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      ...headers,
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
-  const text = await res.text();
-  let data: unknown = {};
-  if (text) {
+
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      data = JSON.parse(text);
-    } catch {
-      if (!res.ok) {
-        throw new Error(`Request failed (${res.status}): ${text.slice(0, 140)}`);
+      const res = await fetch(url, {
+        ...init,
+        method,
+        cache: isGet ? 'no-store' : init?.cache,
+        signal: init?.signal ?? controller.signal,
+        headers: {
+          Accept: 'application/json',
+          ...headers,
+          ...(init?.headers as Record<string, string> | undefined),
+        },
+      });
+      const text = await res.text();
+      const contentType = res.headers.get('content-type') ?? '';
+      let data: unknown = {};
+
+      if (text) {
+        if (/^\s*<!doctype|^\s*<html/i.test(text) || contentType.includes('text/html')) {
+          throw new Error(
+            res.ok
+              ? `Server returned HTML instead of JSON for ${url}. Please restart the server.`
+              : `Server unavailable (${res.status}) while loading ${url}.`
+          );
+        }
+        try {
+          data = JSON.parse(text);
+        } catch {
+          if (!res.ok) {
+            throw new Error(`Request failed (${res.status}): ${text.slice(0, 140)}`);
+          }
+          throw new Error(`Invalid JSON response (${res.status}) from ${url}.`);
+        }
       }
-      throw new Error(`Invalid server response (${res.status}).`);
+
+      if (!res.ok) {
+        const obj = (data ?? {}) as { error?: string; message?: string };
+        const err = new Error(obj.error || obj.message || `Request failed (${res.status})`);
+        if (isGet && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw err;
+      }
+
+      return data as T;
+    } catch (err) {
+      const errorObj =
+        err instanceof Error && err.name === 'AbortError'
+          ? new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s for ${url}.`)
+          : err instanceof Error
+            ? err
+            : new Error('Network error while contacting the server.');
+      lastError = errorObj;
+      if (isGet && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      throw errorObj;
+    } finally {
+      clearTimeout(timer);
     }
   }
-  if (!res.ok) {
-    const obj = (data ?? {}) as { error?: string; message?: string };
-    throw new Error(obj.error || obj.message || `Request failed (${res.status})`);
-  }
-  return data as T;
+
+  throw lastError ?? new Error('Unable to complete request.');
 }
 
 export const api = {

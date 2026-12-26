@@ -29,9 +29,14 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
-// Prevent internal XSS headers issues on API responses
+app.set('etag', false);
+
+// Prevent stale/304 empty JSON responses and nosniff issues on API responses
 app.use('/api', (_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   next();
 });
 
@@ -410,7 +415,8 @@ app.post('/api/demo-portal/contact', (req, res) => {
 // ============================================================
 
 app.get('/api/dashboard', (_req, res) => {
-  const totals = db.prepare(`
+  try {
+    const totals = db.prepare(`
     SELECT
       COUNT(*) AS total,
       COALESCE(SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END), 0) AS passed,
@@ -529,8 +535,14 @@ app.get('/api/dashboard', (_req, res) => {
     severity_breakdown: severityBreakdown,
     module_breakdown: modRows,
     recent_alerts: recentAlerts,
-    recent_defects: recentDefectsRaw.map(formatDefectRow),
-  });
+      recent_defects: recentDefectsRaw.map(formatDefectRow),
+    });
+  } catch (err) {
+    console.error('[api] /api/dashboard error:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to query dashboard metrics from SQLite.',
+    });
+  }
 });
 
 // Portals CRUD
@@ -977,6 +989,20 @@ app.get('/api/reports/pdf', (_req, res) => {
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'PDF generation failed.' });
   }
+});
+
+// Serve shield icon for direct /favicon.ico requests (prevents browser 404 logs)
+app.get('/favicon.ico', (_req, res) => {
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1D4ED8"/><path d="M16 6l8 3.5v6.2c0 5-3.4 9.5-8 10.8-4.6-1.3-8-5.8-8-10.8V9.5L16 6z" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/><path d="M12.5 16.2l2.4 2.4 4.8-5" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  );
+});
+
+// Return clean JSON 404 for unmatched /api/* endpoints instead of HTML fallback
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 // Ensure API routes always return clean JSON error payloads

@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Globe,
@@ -116,6 +116,7 @@ export default function App() {
 
   const [selectedDefect, setSelectedDefect] = useState<Defect | null>(null);
   const [avatarError, setAvatarError] = useState(false);
+  const hasLoadedMetricsRef = useRef(false);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -130,7 +131,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [m, p, s, r, d, a, b] = await Promise.all([
+      const [mRes, pRes, sRes, rRes, dRes, aRes, bRes] = await Promise.allSettled([
         api.getDashboard(),
         api.getPortals(),
         api.getSchedules(),
@@ -139,16 +140,75 @@ export default function App() {
         api.getAlerts(),
         api.getLatestBatchAi(),
       ]);
-      setMetrics(m);
-      setPortals(p);
-      setSchedules(s);
-      setRuns(r);
-      setDefects(d);
-      setAlerts(a);
-      setBatchAi(b);
-      setLoadError(null);
+
+      const failedSections: string[] = [];
+
+      if (mRes.status === 'fulfilled' && mRes.value && typeof mRes.value === 'object') {
+        hasLoadedMetricsRef.current = true;
+        setMetrics(mRes.value);
+      } else {
+        failedSections.push('dashboard');
+      }
+
+      if (pRes.status === 'fulfilled' && Array.isArray(pRes.value)) {
+        setPortals(pRes.value);
+      } else {
+        failedSections.push('portals');
+      }
+
+      if (sRes.status === 'fulfilled' && Array.isArray(sRes.value)) {
+        setSchedules(sRes.value);
+      } else {
+        failedSections.push('schedules');
+      }
+
+      if (rRes.status === 'fulfilled' && Array.isArray(rRes.value)) {
+        setRuns(rRes.value);
+      } else {
+        failedSections.push('runs');
+      }
+
+      if (dRes.status === 'fulfilled' && Array.isArray(dRes.value)) {
+        setDefects(dRes.value);
+      } else {
+        failedSections.push('defects');
+      }
+
+      if (aRes.status === 'fulfilled' && Array.isArray(aRes.value)) {
+        setAlerts(aRes.value);
+      } else {
+        failedSections.push('alerts');
+      }
+
+      if (bRes.status === 'fulfilled') {
+        setBatchAi(bRes.value ?? null);
+      } else {
+        failedSections.push('AI report');
+      }
+
+      if (mRes.status === 'rejected') {
+        const reason = mRes.reason instanceof Error ? mRes.reason.message : 'Unable to connect to GovTest AI server.';
+        if (!hasLoadedMetricsRef.current) {
+          setLoadError(reason);
+        } else {
+          setBannerMsg({ kind: 'err', text: `Refresh failed: ${reason}` });
+        }
+      } else {
+        setLoadError(null);
+        if (failedSections.length > 0) {
+          setBannerMsg({
+            kind: 'err',
+            text: `Some sections could not refresh (${failedSections.join(', ')}). Displaying available data.`,
+          });
+        }
+      }
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to GovTest AI server.');
+      const reason = err instanceof Error ? err.message : 'Unable to connect to GovTest AI server.';
+      if (!hasLoadedMetricsRef.current) {
+        setLoadError(reason);
+      } else {
+        setBannerMsg({ kind: 'err', text: `Refresh failed: ${reason}` });
+      }
     } finally {
       setLoading(false);
     }
