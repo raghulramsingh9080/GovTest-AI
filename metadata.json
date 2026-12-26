@@ -1,0 +1,6 @@
+{
+  "name": "GovTest AI",
+  "description": "Automated website testing, defect detection, AI log analysis, and continuous monitoring platform for government digital portals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
